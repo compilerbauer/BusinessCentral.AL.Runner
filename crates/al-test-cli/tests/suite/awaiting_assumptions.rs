@@ -1,17 +1,24 @@
 //! `--awaiting-assumptions`: an assumption that waits for a corpus pin fails the check once the pin is in the
-//! pinned corpus. The first test is the check itself over the real registry and the pinned corpus (cheap while no
-//! awaited case has landed: nothing is compiled); the others inject an entry through `AL_AWAITING_EXTRA`. An awaited
+//! pinned corpus. These tests are the mechanics, on entries injected through `AL_AWAITING_EXTRA` (which replaces the
+//! registry); the check over the real registry and pin is `tests/awaiting_registry.rs`. An awaited
 //! case is a pending citation (`corpus-pr<N>:"<codeunit>"[/<test>]`) or `must-not-compile:<stem>`, found by name at
 //! the pin, wherever its file sits.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The repository, or the checkout named by `AL_AWAITING_ROOT` (to time the suite at another corpus pin, for
+/// example a bump's worktree).
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+    std::env::var_os("AL_AWAITING_ROOT").map_or_else(
+        || {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .canonicalize()
+                .unwrap()
+        },
+        PathBuf::from,
+    )
 }
 
 /// A small test codeunit (60184) that needs no Microsoft app, and one that does not exist, as awaited cases.
@@ -24,8 +31,19 @@ fn cli(args: &[&str], extra: Option<&str>) -> (i32, String, String) {
     cli_pending(args, extra, None)
 }
 
-/// `cli` with `metrics/awaiting-pending.txt` replaced by `pending` (`AL_AWAITING_PENDING_FILE`).
+/// `cli` with `metrics/awaiting-pending.txt` replaced by `pending` (`AL_AWAITING_PENDING_FILE`); with `None`, by a
+/// file that lists no id at this pin, because the real file lists the real registry's pending ids, which an injecting
+/// call does not have (they would be stale lines).
 fn cli_pending(args: &[&str], extra: Option<&str>, pending: Option<&Path>) -> (i32, String, String) {
+    let empty = tempfile::tempdir().unwrap();
+    let pending = pending.map_or_else(
+        || {
+            let file = empty.path().join("awaiting-pending.txt");
+            std::fs::write(&file, format!("corpus {}\n", pin())).unwrap();
+            file
+        },
+        Path::to_path_buf,
+    );
     assert!(
         root().join("corpus").join(PRESENT_FILE).exists(),
         "corpus submodule not checked out: run `git submodule update --init`"
@@ -36,10 +54,7 @@ fn cli_pending(args: &[&str], extra: Option<&str>, pending: Option<&Path>) -> (i
         Some(e) => cmd.env("AL_AWAITING_EXTRA", e),
         None => cmd.env_remove("AL_AWAITING_EXTRA"),
     };
-    match pending {
-        Some(p) => cmd.env("AL_AWAITING_PENDING_FILE", p),
-        None => cmd.env_remove("AL_AWAITING_PENDING_FILE"),
-    };
+    cmd.env("AL_AWAITING_PENDING_FILE", pending);
     let out = cmd.output().unwrap();
     (
         out.status.code().unwrap_or(-1),
@@ -48,11 +63,25 @@ fn cli_pending(args: &[&str], extra: Option<&str>, pending: Option<&Path>) -> (i
     )
 }
 
-/// The check over the real registry: no assumption may outlive the corpus pin that replaces it.
+/// The mechanics below run on injected entries only: `AL_AWAITING_EXTRA` replaces the registry, so a call costs the
+/// same at every corpus pin and the real registry's landed entries are not run again per test. The check over the real
+/// registry is `tests/awaiting_registry.rs`, once, against the release binary.
 #[test]
-fn no_assumption_outlives_its_corpus_pin() {
-    let (code, out, err) = cli(&["--awaiting-assumptions"], None);
+fn injected_entries_replace_the_registry() {
+    let extra = format!("code-coverage-snapshot-while-logging;5806;2020-01-02;{MISSING}");
+    let (code, out, err) = cli(&["--awaiting-assumptions"], Some(&extra));
     assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains("awaiting assumptions: 1, none with its corpus pin landed"),
+        "{out}{err}"
+    );
+    // An empty value injects none.
+    let (code, out, err) = cli(&["--awaiting-assumptions"], Some(""));
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        out.contains("awaiting assumptions: 0, none with its corpus pin landed"),
+        "{out}{err}"
+    );
 }
 
 #[test]
@@ -297,10 +326,10 @@ fn a_partial_version_selection_leaves_the_pending_file_alone() {
     let listed = format!("corpus {}\ncode-coverage-snapshot-while-logging\n", pin());
     std::fs::write(&file, &listed).unwrap();
     // Neighbor: with every version the listed id that is not pending is a stale line.
-    let (code, out, err) = cli_pending(&["--awaiting-assumptions"], None, Some(&file));
+    let (code, out, err) = cli_pending(&["--awaiting-assumptions"], Some(""), Some(&file));
     assert_eq!(code, 1, "{out}{err}");
     // Only BC 29 ran: the id may be pending on BC 28 only, so the file is not judged.
-    let (code, out, err) = cli_pending(&["--awaiting-assumptions", "--bc-version", "29"], None, Some(&file));
+    let (code, out, err) = cli_pending(&["--awaiting-assumptions", "--bc-version", "29"], Some(""), Some(&file));
     assert_eq!(code, 0, "{out}{err}");
     // The rewrite is refused, and the file stays as it was.
     let update = [
@@ -309,7 +338,7 @@ fn a_partial_version_selection_leaves_the_pending_file_alone() {
         "--bc-version",
         "29",
     ];
-    let (code, out, err) = cli_pending(&update, None, Some(&file));
+    let (code, out, err) = cli_pending(&update, Some(""), Some(&file));
     assert_ne!(code, 0, "{out}{err}");
     assert!(
         err.contains("--update-awaiting-pending needs every configured BC version"),
