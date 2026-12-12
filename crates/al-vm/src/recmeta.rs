@@ -615,7 +615,9 @@ impl Session {
             | RecordOp::HasLinks
             | RecordOp::CopyLinks => self.record_links(method, rec, t, args),
             RecordOp::TableName => Ok(Value::Text(t.name.clone().into())),
-            RecordOp::TableCaption => self.caption_checked(t).map(|c| Value::Text(c.into())),
+            RecordOp::TableCaption => self
+                .caption_checked(t, crate::translations::CaptionReader::TableCaption)
+                .map(|c| Value::Text(c.into())),
             RecordOp::FieldName => Ok(Value::Text(t.fields[arg_pos(args, 0)?].name.clone().into())),
             RecordOp::FieldCaption => self
                 .field_caption_checked(t, arg_pos(args, 0)?, Some(rec))
