@@ -22,7 +22,7 @@
 use crate::describe::Describe;
 use crate::native::{Ctx, NativeFn, Signal, unsupported};
 use crate::signature::Signature;
-use crate::stream::{BlobRef, Encoding, InState, write_bytes};
+use crate::stream::{BlobRef, Encoding, InState};
 use crate::value::{LibraryValue, Value};
 
 type Out = Result<Value, Signal>;
@@ -64,6 +64,10 @@ pub struct FileState {
     /// A `Seek` set the position since `Create`, `Open` or `CreateTempFile`: the next `Write` runs only where it appends
     /// at the end and rests on assumption `file-seek-write-lands`.
     pub seeked: bool,
+    /// Where `Seek` left the file and where `Write` writes next: the position of a File handle. An `OutStream` the file
+    /// shares keeps its own position in [`crate::stream::BlobBuf::write_pos`], which a seek does not move, and starts at this
+    /// position when it is created (measured on BC 27.6.48260.2, probe `P51FileSameOutStreamSeek`).
+    pub file_pos: usize,
     /// The facts of the handle since its `Create` or `Open` (the two modes are filled in at the `Close`).
     pub handle: FileHandle,
 }
@@ -80,6 +84,7 @@ impl Default for FileState {
             writable: false,
             temp: false,
             seeked: false,
+            file_pos: 0,
             handle: FileHandle::default(),
         }
     }
@@ -188,6 +193,7 @@ fn create(c: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) -> Out {
         s.temp = false;
         s.handle = handle;
         s.seeked = false;
+        s.file_pos = 0;
         Ok(())
     })?;
     c.fs_opened(&name);
@@ -234,6 +240,7 @@ fn open(c: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) -> Out {
         s.temp = false;
         s.handle = handle;
         s.seeked = false;
+        s.file_pos = 0;
         Ok(s.blob.clone())
     })
     .map(|blob| c.fs_opened_buffer(&name, &blob))?;
@@ -261,6 +268,7 @@ fn create_temp(c: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) -> Out {
         s.temp = true;
         s.handle = FileHandle::default();
         s.seeked = false;
+        s.file_pos = 0;
         Ok(())
     })?;
     Ok(Value::Boolean(true))
@@ -334,11 +342,8 @@ fn write(_: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) -> Out {
         // The one write after a seek that evidence measures is the append a test framework's log makes: `Seek(File.Len())`,
         // then the line (al-runner issue 10455, assumption `file-seek-write-lands`). Any other position a seek set (over
         // content, or past the end) has no measured write.
-        let (write_pos, len) = {
-            let b = s.blob.borrow();
-            (b.write_pos, b.bytes.len())
-        };
-        if s.seeked && write_pos != len {
+        let (file_pos, len) = (s.file_pos, s.blob.borrow().bytes.len());
+        if s.seeked && file_pos != len {
             return unsupported(
                 "File.Write after File.Seek to a position that is not the end (what BC writes there is not pinned)",
             );
@@ -353,7 +358,8 @@ fn write(_: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) -> Out {
             ));
         };
         text.push_str("\r\n");
-        write_bytes(&s.blob, &s.enc.encode(&text));
+        let (_, end) = crate::stream::write_bytes_at_pos(&s.blob, file_pos, &s.enc.encode(&text));
+        s.file_pos = end;
         Ok(Value::Null)
     })
 }
@@ -384,6 +390,9 @@ fn seek(_: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) -> Out {
     };
     with_file(r, |s| {
         if !s.open {
+            if s.temp {
+                crate::assumptions::assume(crate::assumptions::Assumption::FileSeekWriteLands);
+            }
             return crate::native::raise("The file is not open.", "FileNotOpened");
         }
         if pos < 0 {
@@ -392,7 +401,10 @@ fn seek(_: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) -> Out {
                 "the rest of the text of File.Seek's negative-position error (corpus:\"LT P110 File Read Seek\"/P110_Seek `seek_negative` pins it up to its first quote)",
             ))));
         }
-        s.blob.borrow_mut().write_pos = pos as usize;
+        if s.temp || s.handle.in_streams > 0 || s.handle.out_streams > 0 {
+            crate::assumptions::assume(crate::assumptions::Assumption::FileSeekWriteLands);
+        }
+        s.file_pos = pos as usize;
         s.seeked = true;
         Ok(Value::Null)
     })
@@ -408,9 +420,13 @@ fn create_out_stream(_: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) ->
         if !s.writable {
             return unsupported("File.CreateOutStream on a file opened without WriteMode (error text not pinned)");
         }
-        if s.blob.borrow().write_pos != 0 {
+        if s.file_pos != 0 {
             return unsupported("File.CreateOutStream after the file was written (where it writes is not pinned)");
         }
+        if s.seeked {
+            crate::assumptions::assume(crate::assumptions::Assumption::FileSeekWriteLands);
+        }
+        s.blob.borrow_mut().write_pos = s.file_pos;
         s.handle.out_streams += 1;
         Ok((s.blob.clone(), s.enc))
     })?;
@@ -424,6 +440,9 @@ fn create_out_stream(_: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) ->
 fn create_in_stream(_: &mut dyn Ctx, r: Option<&mut Value>, a: &mut [Value]) -> Out {
     let (blob, enc) = with_file(r, |s| {
         open_file_needed(s, "File.CreateInStream")?;
+        if s.seeked {
+            crate::assumptions::assume(crate::assumptions::Assumption::FileSeekWriteLands);
+        }
         s.handle.in_streams += 1;
         Ok((s.blob.clone(), s.enc))
     })?;

@@ -2,7 +2,10 @@
 //! position at or beyond the length is accepted, a negative one raises the pinned code, and a file that is not open raises
 //! the pinned FileNotOpened error. The corpus cell reads after the seek; the one write at a position a seek set that the
 //! evidence measures is the append a test framework's log makes (`Seek(File.Len())` then the line, assumption
-//! `file-seek-write-lands`).
+//! `file-seek-write-lands`). A seek moves the position the file's streams share: an `OutStream` created after a
+//! `Seek(0)` writes over the start, an `OutStream` that existed before the seek keeps its own position and appends, and an
+//! `InStream` always reads from the start (measured on BC 27.6.48260.2, probe `P48FileSeekStreams` and
+//! `P51FileSameOutStreamSeek`).
 
 use super::files::{refused, run_on, text};
 use al_builtins::assumptions::{self, Assumption};
@@ -28,15 +31,32 @@ fn seek_to_the_length_then_a_text_write_appends_the_next_log_line() {
 }
 
 /// A write at any other position a seek set is not measured: overwriting content and the gap past the end both refuse.
+/// Each refused clause has its own test: a seek to the start, to a middle offset and past the end.
 #[test]
-fn a_write_after_a_seek_to_a_position_that_is_not_the_end_refuses() {
-    for body in [
+fn a_write_after_a_seek_to_the_start_refuses() {
+    let r = refused(
+        "F: File;",
         "F.TextMode := true; F.WriteMode := true; F.Create('p.txt'); F.Write('abc'); F.Seek(0); F.Write('X');",
+    );
+    assert!(r.contains("File.Write after File.Seek"), "{r}");
+}
+
+#[test]
+fn a_write_after_a_seek_to_a_middle_offset_refuses() {
+    let r = refused(
+        "F: File;",
+        "F.TextMode := true; F.WriteMode := true; F.Create('m.txt'); F.Write('abc'); F.Seek(2); F.Write('X');",
+    );
+    assert!(r.contains("File.Write after File.Seek"), "{r}");
+}
+
+#[test]
+fn a_write_after_a_seek_past_the_end_refuses() {
+    let r = refused(
+        "F: File;",
         "F.TextMode := true; F.WriteMode := true; F.Create('g.txt'); F.Write('ab'); F.Seek(F.Len() + 10); F.Write('x');",
-    ] {
-        let r = refused("F: File;", body);
-        assert!(r.contains("File.Write after File.Seek"), "{r}");
-    }
+    );
+    assert!(r.contains("File.Write after File.Seek"), "{r}");
 }
 
 #[test]
@@ -104,4 +124,81 @@ fn a_later_seek_replaces_the_position() {
     );
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(s.files().read("r.txt").unwrap(), b"abc\r\nZ\r\n");
+}
+
+/// A seek moves the position a file's streams share: an `OutStream` created after a `Seek(0)` writes over the start, and
+/// `OutStream.Write(Text)` keeps its terminator there (measured on BC 27.6.48260.2, probe `P48FileSeekStreams`).
+#[test]
+fn an_outstream_created_after_a_seek_to_the_start_writes_over_the_content() {
+    let (r, s) = run_on(
+        MemFileSystem::default(),
+        "F: File; O: OutStream;",
+        "F.Create('a.bin'); F.CreateOutStream(O); O.Write('AB'); F.Seek(0); F.CreateOutStream(O); O.Write('CD');
+         F.Close();",
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(s.files().read("a.bin").unwrap(), b"CD\0");
+}
+
+/// A `Seek(0)` before the first `OutStream` write leaves the text and its terminator alone (measured on BC 27.6.48260.2,
+/// probe `P48FileSeekStreams`).
+#[test]
+fn a_seek_to_the_start_before_the_first_outstream_write_writes_the_text_and_terminator() {
+    let (r, s) = run_on(
+        MemFileSystem::default(),
+        "F: File; O: OutStream;",
+        "F.Create('b.bin'); F.Seek(0); F.CreateOutStream(O); O.Write('XY'); F.Close();",
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(s.files().read("b.bin").unwrap(), b"XY\0");
+}
+
+/// An `InStream` on a file always reads from the start, whether it was created after or before a `Seek` (measured on BC
+/// 27.6.48260.2, probe `P48FileSeekStreams`).
+#[test]
+fn an_instream_created_after_a_seek_reads_from_the_start() {
+    assert_eq!(
+        text(
+            "F: File; O: OutStream; I: InStream; T: Text;",
+            "F.Create('c.bin'); F.CreateOutStream(O); O.Write('ABCDEFGH'); F.Close();
+             F.Open('c.bin'); F.Seek(4); F.CreateInStream(I); I.ReadText(T); F.Close(); exit(T);",
+        ),
+        "ABCDEFGH"
+    );
+}
+
+#[test]
+fn an_instream_created_before_a_seek_reads_from_the_start() {
+    assert_eq!(
+        text(
+            "F: File; O: OutStream; I: InStream; T: Text;",
+            "F.Create('d.bin'); F.CreateOutStream(O); O.Write('ABCDEFGH'); F.Close();
+             F.Open('d.bin'); F.CreateInStream(I); F.Seek(4); I.ReadText(T); F.Close(); exit(T);",
+        ),
+        "ABCDEFGH"
+    );
+}
+
+/// The same OutStream keeps its own position across a `Seek`: it appends after its earlier write instead of writing at the
+/// start the seek set (measured on BC 27.6.48260.2, probe `P51FileSameOutStreamSeek`).
+#[test]
+fn the_same_outstream_appends_after_a_seek_to_the_start() {
+    let (r, s) = run_on(
+        MemFileSystem::default(),
+        "F: File; O: OutStream;",
+        "F.Create('e.bin'); F.CreateOutStream(O); O.Write('AB'); F.Seek(0); O.Write('CD'); F.Close();",
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(s.files().read("e.bin").unwrap(), b"AB\0CD\0");
+}
+
+#[test]
+fn the_same_outstream_appends_writetext_after_a_seek_to_the_start() {
+    let (r, s) = run_on(
+        MemFileSystem::default(),
+        "F: File; O: OutStream;",
+        "F.Create('f.bin'); F.CreateOutStream(O); O.WriteText('AB'); F.Seek(0); O.WriteText('CD'); F.Close();",
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(s.files().read("f.bin").unwrap(), b"ABCD");
 }

@@ -565,6 +565,14 @@ pub fn note_write(buf: &mut BlobBuf) {
 /// append into a buffer a marked text was written to leaves bytes that no longer stand for what BC holds: the buffer's mark
 /// becomes `rendered_text::WRITTEN_OVER_KIND` (ADR-040 amendment 2026-11-12, A4).
 pub(crate) fn write_bytes_at(b: &BlobRef, bytes: &[u8]) -> bool {
+    let at = b.borrow().write_pos;
+    write_bytes_at_pos(b, at, bytes).0
+}
+
+/// Writes `bytes` at byte `at` (over what is there, then past the end), moves the buffer's write position to the end, and
+/// answers whether the write started at the end of what the buffer held and the position it ended at. `at` is clamped to the
+/// length; a buffer whose first write replaces an unloaded row's content writes from 0.
+pub(crate) fn write_bytes_at_pos(b: &BlobRef, mut at: usize, bytes: &[u8]) -> (bool, usize) {
     let mut buf = b.borrow_mut();
     buf.unicode_read = None;
     buf.assigned_unsaved = false;
@@ -581,11 +589,12 @@ pub(crate) fn write_bytes_at(b: &BlobRef, bytes: &[u8]) -> bool {
             // corpus:"LT BlobCalc"/RF_GetWithoutCalcFields_ShorterWrite_Modify, corpus:"LT BlobCalc"/RF_GetWithoutCalcFields_LongerWrite_Modify, corpus:"LT BlobCalc"/RF_GetWithoutCalcFields_EmptyStoredBlob_Write_Modify: the record held none of the stored content, the write is all of it.
             buf.bytes.clear();
             buf.write_pos = 0;
+            at = 0;
             buf.render_pending = None;
         }
     }
     note_write(&mut buf);
-    let at = buf.write_pos.min(buf.bytes.len());
+    let at = at.min(buf.bytes.len());
     let appended = at == buf.bytes.len();
     if !appended
         && !bytes.is_empty()
@@ -610,7 +619,7 @@ pub(crate) fn write_bytes_at(b: &BlobRef, bytes: &[u8]) -> bool {
     if buf.write_pos == buf.bytes.len() && buf.render_pending.as_deref() == Some(UNLOADED_WRITE) {
         buf.render_pending = None;
     }
-    appended
+    (appended, buf.write_pos)
 }
 
 /// How text becomes bytes in a stream. MSDos is code page 437 and the default (corpus:"Probe Streams Contracts":
